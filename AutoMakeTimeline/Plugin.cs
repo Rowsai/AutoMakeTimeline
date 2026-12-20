@@ -1,9 +1,10 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Numerics;
 using Dalamud.Configuration;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.ClientState.Objects.Enums;
+using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Game.Command;
 using Dalamud.Game.ClientState.Party;
@@ -18,6 +19,7 @@ using FFXIVClientStructs.FFXIV.Client.Network;
 using Lumina.Excel.Sheets;
 using NativeCharacter = FFXIVClientStructs.FFXIV.Client.Game.Character.Character;
 using Status = Lumina.Excel.Sheets.Status;
+using StatusList = Dalamud.Game.ClientState.Statuses.StatusList;
 
 namespace AutoMakeTimeline;
 
@@ -44,11 +46,35 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly IDutyState duty;
     private readonly IPluginLog log;
     private readonly StatusCatalog statusCatalog;
+    private readonly GameTooltipText gameText;
     private readonly AbilityRateCatalog abilityRates;
     private readonly BuffApplicationTracker buffApplications = new();
     private Hook<ActionEffectHandler.Delegates.Receive>? hook;
     private Hook<PacketDispatcher.Delegates.HandleActorControlPacket>? periodicHook;
     private delegate void EffectResultDelegate(uint target, byte* packet, byte replaying);
+    private Hook<StatusManager.Delegates.ProcessHotDot>? periodicDetails;
+    [ThreadStatic] private static DotContext? pendingDot;
+    private sealed class DotContext(uint actor, uint status, uint amount)
+    {
+        public readonly uint Actor = actor, Status = status, Amount = amount;
+        public uint Source;
+        public byte Type;
+    }
+    private readonly RecordedStatusText recorded = new();
+    private bool metadataWarning;
+    private Encounter? lastCompleted;
+    private long completedTick;
+    private void EndSession(string reason, bool discontinuity = false)
+    {
+        // On a seek, queued HP may already come from the new playback position.
+        if (discontinuity) hpResults.Clear();
+        Drain();
+        Finish(reason);
+        lastCompleted = null;
+        hpResults.Clear();
+        Libra.Clear();
+        buffApplications.Clear();
+    }
     private Hook<EffectResultDelegate>? resultHook;
     private Hook<EffectResultDelegate>? basicResultHook;
     private readonly ConcurrentQueue<HpResult> hpResults = new();
@@ -80,7 +106,22 @@ public sealed unsafe class Plugin : IDalamudPlugin
     internal DevLibraLink Libra { get; }
     internal HistoryStore History { get; }
     internal Encounter? Current { get; private set; }
-    internal Encounter? Selected { get; set; }
+    private Encounter? selected;
+    internal Encounter? Selected
+    {
+        get => selected;
+        set
+        {
+            if (value is { AnalysisVersion: < 4 })
+            {
+                // Upgrade legacy data in memory only when opened. No file rewrite.
+                var memo = new Dictionary<(uint, uint, bool?, string), StatusInfo>();
+                value.Rows = value.Rows.Select(row => CombatDetails.RefreshDotName(row with { Hit = Analyse(row.Hit, memo) })).ToList();
+                value.AnalysisVersion = 4;
+            }
+            selected = value;
+        }
+    }
     internal string Message { get; private set; } = "";
     internal string Error { get; private set; } = "";
     internal bool HookReady => hook?.IsEnabled == true && periodicHook?.IsEnabled == true;
@@ -108,24 +149,23 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     public Plugin(IDalamudPluginInterface pi, ICommandManager commands, IFramework framework,
         ICondition condition, IClientState client, IObjectTable objects, IPartyList party,
-        IDataManager data, IDutyState duty, IGameInteropProvider interop, IPluginLog log, ITextureProvider textures)
+        IDataManager data, IDutyState duty, IGameInteropProvider interop, IPluginLog log, ITextureProvider textures, ISeStringEvaluator evaluator,
+        IAddonLifecycle lifecycle)
     {
         this.pi = pi; this.commands = commands; this.framework = framework; this.condition = condition;
         this.client = client; this.objects = objects; this.party = party; this.data = data; this.duty = duty; this.log = log;
+        gameText = new(framework, log, evaluator);
         var descriptions = data.GetExcelSheet<ActionTransient>(Dalamud.Game.ClientLanguage.Japanese);
         abilityRates = new(data.GetExcelSheet<Lumina.Excel.Sheets.Action>(Dalamud.Game.ClientLanguage.Japanese)
             .Where(a => !a.IsPvP && a.ClassJobCategory.RowId != 0)
-            .Select(a => new AbilityText(a.RowId, a.Name.ToString(), descriptions.GetRowOrDefault(a.RowId)?.Description.ToString() ?? ""))
+            .Where(a => descriptions.GetRowOrDefault(a.RowId) is { } d && !d.Description.IsEmpty)
+            .Select(a => ReadAbilityTips(a.RowId)!)
             .Where(a => a.Description.Length > 0),
-            data.GetExcelSheet<Status>(Dalamud.Game.ClientLanguage.Japanese).ToDictionary(s => s.RowId, s => s.Name.ToString()));
+            data.GetExcelSheet<Status>(Dalamud.Game.ClientLanguage.Japanese).ToDictionary(s => s.RowId, s => s.Name.ExtractText()), ReadAbilityTips);
         statusCatalog = new(data.GetExcelSheet<Status>().Select(s =>
-        {
-            var info = DefenseRules.Describe(s.RowId, s.Name.ToString(), s.Icon, s.StatusCategory, s.IsFcBuff, s.Description.ToString());
-            return info.Category == 1 && DefenseRules.IsDefensive(info) && !DefenseRules.IsBarrier(info) ? abilityRates.Resolve(info) : info;
-        }));
+            DefenseRules.Describe(s.RowId, s.Name.ExtractText(), s.Icon, s.StatusCategory, s.IsFcBuff, s.Description.ExtractText())));
         Config = pi.GetPluginConfig() as Configuration ?? new();
         Config.HiddenColumns ??= [];
-        Libra = new(pi);
         if (string.IsNullOrWhiteSpace(Config.OutputFolder))
         {
             try { Config.OutputFolder = DownloadsFolder.Get(); }
@@ -136,6 +176,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         catch (Exception ex) { Fail("履歴読み込み", ex); }
         try
         {
+            recorded.Learn(History.Items.SelectMany(e => e.Rows));
             var aaNames = data.GetExcelSheet<Lumina.Excel.Sheets.Action>()
                 .Where(a => a.ActionCategory.RowId == 1 || a.RowId == 7)
                 .Select(a => a.Name.ToString()).Where(n => n.Length > 0).ToHashSet(StringComparer.Ordinal);
@@ -163,15 +204,24 @@ public sealed unsafe class Plugin : IDalamudPlugin
         try
         {
             resultHook = interop.HookFromSignature<EffectResultDelegate>("48 8B C4 44 88 40 18 89 48 08", ReceiveResult);
-            basicResultHook = interop.HookFromSignature<EffectResultDelegate>("40 53 41 54 41 55 48 83 EC 40 83 3D ?? ?? ?? ?? ??", ReceiveBasicResult);
-            resultHook.Enable(); basicResultHook.Enable();
+            resultHook.Enable();
         }
-        catch (Exception ex)
+        catch (Exception ex) { log.Warning(ex, "詳細HP通知の監視を開始できません。取得できないHPは推定します。"); }
+        try
         {
-            resultHook?.Disable(); basicResultHook?.Disable();
-            Fail("HP更新監視を初期化できません。残りHPは取得不可になります", ex);
+            basicResultHook = interop.HookFromSignature<EffectResultDelegate>("40 53 41 54 41 55 48 83 EC 40 83 3D ?? ?? ?? ?? ??", ReceiveBasicResult);
+            basicResultHook.Enable();
         }
+        catch (Exception ex) { log.Warning(ex, "簡易HP通知の監視を開始できません。取得できないHPは推定します。"); }
+        try
+        {
+            periodicDetails = interop.HookFromAddress<StatusManager.Delegates.ProcessHotDot>(
+                StatusManager.Addresses.ProcessHotDot.Value, ObservePeriodic);
+            periodicDetails.Enable();
+        }
+        catch (Exception ex) { log.Warning(ex, "DoT追加情報を取得できません。継続ダメージ通知のみ使用します。"); }
         commands.AddHandler("/amt", new CommandInfo(Command) { HelpMessage = "画面表示: /amt | 記録開始: /amt on | 記録停止: /amt off" });
+        Libra = new(pi, lifecycle, framework);
         framework.Update += Update;
         client.TerritoryChanged += TerritoryChanged;
         client.Logout += Logout;
@@ -195,7 +245,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     internal void SetEnabled(bool enabled)
     {
         if (enabled && !HookReady) { Message = "攻撃監視が利用できません。Dalamudログを確認してください。"; return; }
-        if (!enabled) { Drain(); Finish("手動停止"); }
+        if (!enabled) EndSession("手動停止");
         Config.Enabled = enabled;
         pi.SavePluginConfig(Config);
         Message = enabled ? "自動作成を起動しました。戦闘開始を待機中です。" : "自動作成を停止しました。";
@@ -218,15 +268,39 @@ public sealed unsafe class Plugin : IDalamudPlugin
     internal void Export()
     {
         if (Selected == null || Selected.End == null) return;
-        try { Message = "CSV保存: " + Csv.Export(Selected, Config.OutputFolder); }
+        try
+        {
+            RefreshLabels(Selected);
+            Message = "CSV保存: " + Csv.Export(Selected, Config.OutputFolder);
+        }
         catch (Exception ex) { Fail("CSV出力", ex); }
+    }
+
+    private void RefreshLabels(Encounter encounter)
+    {
+        for (var index = 0; index < encounter.Rows.Count; index++)
+        {
+            var row = encounter.Rows[index];
+            foreach (var effects in new[] { row.Hit.Effects, row.EnemyEffects })
+            {
+                if (effects == null) continue;
+                for (var i = 0; i < effects.Count; i++)
+                {
+                    var status = effects[i];
+                    if (StatusText.Unresolved(status.Name) || StatusText.Unresolved(status.Description) || string.IsNullOrEmpty(status.Description) ||
+                        status.Name.Contains("Status#") || string.IsNullOrWhiteSpace(status.Name))
+                        effects[i] = StatusForDisplay(status);
+                }
+            }
+            encounter.Rows[index] = CombatDetails.RefreshDotName(row);
+        }
     }
 
     internal void SetMode(CaptureMode mode)
     {
         if (mode == Config.Mode) return;
-        Drain(); Finish("モード変更");
-        Config.Mode = mode; waitForCombatClear = false; outOfCombatTick = null; buffApplications.Clear();
+        EndSession("モード変更");
+        Config.Mode = mode; waitForCombatClear = false; outOfCombatTick = null;
         replayCursor.Reset(); pi.SavePluginConfig(Config);
         Message = ModeLabel + "に切り替えました。";
     }
@@ -238,8 +312,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var paused = active && (replay->PlaybackControls & ContentsReplayPlaybackControl.Paused) != 0;
         if (active != ReplayActive)
         {
-            buffApplications.Clear();
-            Drain(); Finish(active ? "リプレイ開始" : "リプレイ終了", ClockTick);
+            EndSession(active ? "リプレイ開始" : "リプレイ終了", true);
             replayCursor.Reset(); waitForCombatClear = false; outOfCombatTick = null;
         }
         if (active)
@@ -248,8 +321,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (replayCursor.Observe(seconds, Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency, replay->PlaybackSpeed) &&
                 Config.Mode == CaptureMode.Replay)
             {
-                buffApplications.Clear();
-                Drain(); Finish("リプレイ位置変更", ClockTick);
+                EndSession("リプレイ位置変更", true);
                 waitForCombatClear = false; outOfCombatTick = null;
             }
             replayPositionSeconds = seconds;
@@ -294,52 +366,186 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return ids;
     }
 
+    private AbilityText? ReadAbilityTips(uint id)
+    {
+        var action = data.GetExcelSheet<Lumina.Excel.Sheets.Action>(Dalamud.Game.ClientLanguage.Japanese).GetRowOrDefault(id);
+        if (action == null || action.Value.IsPvP) return null;
+        var descriptionRow = data.GetExcelSheet<ActionTransient>(Dalamud.Game.ClientLanguage.Japanese).GetRowOrDefault(id);
+        var description = descriptionRow == null ? "" : gameText.ReadActionTips(id, action.Value.ClassJob.RowId, descriptionRow.Value.Description);
+        return new(id, gameText.ResolveRsv(action.Value.Name.ExtractText()), description);
+    }
+
+    internal string StatusTips(StatusInfo status)
+    {
+        if (status.ActionTips.Length > 0) return status.ActionTips;
+        return status.Category == 1 && DefenseRules.IsDefensive(status)
+            ? abilityRates.Resolve(status, status.ReductionActionId).ActionTips : "";
+    }
+
+    private void WarnMetadata(Exception ex)
+    {
+        if (metadataWarning) return;
+        metadataWarning = true;
+        log.Warning(ex, "付加情報の取得に失敗しました。被ダメージの記録を継続します。");
+    }
+
+    internal StatusInfo StatusForDisplay(StatusInfo status) => ResolveStatus(status, false);
+    private StatusInfo ResolveStatus(StatusInfo status, bool capture)
+    {
+        try { return recorded.Fill(ExpandStatus(status, capture)); }
+        catch (Exception ex) { WarnMetadata(ex); return recorded.Fill(status); }
+    }
+    private StatusInfo ExpandStatus(StatusInfo status, bool capture)
+    {
+        if (status.Id == 0 || (!capture && !status.Name.Contains("Status#") && !string.IsNullOrWhiteSpace(status.Name) && !StatusText.Unresolved(status.Name) &&
+            status.Description.Length > 0 && !StatusText.Unresolved(status.Description))) return status;
+        var row = data.GetExcelSheet<Status>().GetRowOrDefault(status.Id);
+        if (row == null) return status;
+        var name = gameText.Read("Status", status.Id, 0, row.Value.Name.ExtractText());
+        var description = gameText.Read("Status", status.Id, 1, row.Value.Description.ExtractText());
+        // Preserve already resolved historical text when its RSV is no longer loaded.
+        if ((name.Length == 0 || StatusText.Unresolved(name)) && !StatusText.Unresolved(status.Name)) name = status.Name;
+        if ((StatusText.Unresolved(description) || description.Length == 0) && status.Description.Length > 0 && !StatusText.Unresolved(status.Description)) description = status.Description;
+        if (name == status.Name && description == status.Description) return status;
+        var metadata = DefenseRules.Describe(status.Id, name, status.Icon, status.Category, status.IsCompany, description);
+        return status with { Name = name, Description = description,
+            Defensive = status.Defensive || metadata.Defensive, Barrier = status.Barrier || metadata.Barrier };
+    }
+
+    private Hit Analyse(Hit hit, Dictionary<(uint, uint, bool?, string), StatusInfo>? memo = null)
+    {
+        if (hit.Effects == null) return hit;
+        var effects = new List<StatusInfo>(hit.Effects.Count);
+        foreach (var slot in hit.Effects)
+        {
+            var s = ResolveStatus(slot, memo == null);
+            if (s.Category == 1 && DefenseRules.IsDefensive(s))
+            {
+                var action = CombatDetails.Origin(s, hit.Effects);
+                var key = (s.Id, action, s.InterventionBoost, s.Description);
+                if (memo != null && s.SourceId == 0 && memo.TryGetValue(key, out var cached))
+                    s = s with { ReductionPhysical = cached.ReductionPhysical, ReductionMagical = cached.ReductionMagical,
+                        ReductionSource = cached.ReductionSource, ReductionActionId = cached.ReductionActionId, ActionTips = cached.ActionTips,
+                        CandidateMin = cached.CandidateMin, CandidateMax = cached.CandidateMax };
+                else
+                {
+                    StatusInfo parsed;
+                    try { parsed = abilityRates.ResolveForHit(s, hit.TargetId, action, s.InterventionBoost); }
+                    catch (Exception ex) { WarnMetadata(ex); effects.Add(s); continue; }
+                    // Older logs sometimes retain an action which is no longer in the current sheet.
+                    if (parsed.ReductionPhysical.HasValue || parsed.CandidateMin.HasValue || !s.ReductionPhysical.HasValue) s = parsed;
+                    if (memo != null && s.SourceId == 0) memo[key] = s;
+                }
+            }
+            effects.Add(s);
+        }
+        return hit with { Effects = effects, Statuses = string.Join(",", effects.Select(StatusText.Name)) };
+    }
+
+    private StatusInfo? Slot(uint target, uint id, uint source, float remaining, ushort param)
+    {
+        if (id == 0) return null;
+        string sourceName = "";
+        byte max = 0;
+        try
+        {
+            var actor = source is 0 or 0xE0000000 ? null : objects.SearchByEntityId(source);
+            sourceName = source == target ? "自身" : actor is IPlayerCharacter pc
+                ? pc.ClassJob.Value.Abbreviation.ExtractText() : actor?.Name.TextValue ?? "";
+            max = data.GetExcelSheet<Status>().GetRowOrDefault(id)?.MaxStacks ?? 0;
+        }
+        catch (Exception ex) { WarnMetadata(ex); }
+        var status = statusCatalog.ForSlot(id, source, sourceName, remaining, param, max);
+        if (status == null || status.Category != 1) return status;
+        var now = Environment.TickCount64;
+        return status with
+        {
+            ReductionActionId = buffApplications.Find(target, id, source, now),
+            InterventionBoost = buffApplications.InterventionBoost(target, id, source, now)
+        };
+    }
+
+    private List<StatusInfo>? ReadStatuses(uint target, StatusList? statuses)
+    {
+        if (statuses == null || statuses.Address == 0) return null;
+        var list = new List<StatusInfo>();
+        foreach (var live in statuses)
+        {
+            if (live.StatusId == 0) continue;
+            if (Slot(target, live.StatusId, live.SourceId, live.RemainingTime, live.Param) is { } slot) list.Add(slot);
+        }
+        return list;
+    }
+
     private Hit Snapshot(uint targetId, long? amount)
     {
-        var member = ActiveMembers().FirstOrDefault(m => m.EntityId == targetId);
-        var battle = objects.SearchByEntityId(targetId) as IBattleChara;
-        var statuses = battle?.StatusList ?? member?.Statuses;
-        var job = battle?.ClassJob.Value.Abbreviation.ToString() ?? member?.ClassJob.Value.Abbreviation.ToString() ?? "不明";
-        var hit = statuses == null ? new Hit(job, amount, "取得不可", targetId) :
-            statusCatalog.FromIds(job, amount, targetId, statuses.Select(s => s.StatusId));
-        if (hit.Effects != null && statuses != null)
-            hit = hit with { Effects = hit.Effects.Select(effect =>
+        var tick = ClockTick;
+        IPartyMember? member = null;
+        IBattleChara? battle = null;
+        uint? before = null, maxHp = null;
+        byte? shield = null;
+        var job = "不明";
+        List<StatusInfo>? effects = null;
+        try { member = ActiveMembers().FirstOrDefault(m => m.EntityId == targetId); }
+        catch (Exception ex) { WarnMetadata(ex); }
+        try
+        {
+            battle = objects.SearchByEntityId(targetId) as IBattleChara ?? member?.GameObject as IBattleChara;
+            if (battle?.Address == 0 || battle?.EntityId != targetId) battle = null;
+            if (battle != null && battle.MaxHp > 0 && battle.CurrentHp <= battle.MaxHp)
             {
-                var live = statuses.FirstOrDefault(s => s.StatusId == effect.Id);
-                var originAction = live == null ? 0 : buffApplications.Find(targetId, effect.Id, live.SourceId, Environment.TickCount64);
-                return originAction != 0 && effect.Category == 1 && DefenseRules.IsDefensive(effect) ? abilityRates.Resolve(effect, originAction) : effect;
-            }).ToList() };
-        var maxHp = battle?.MaxHp ?? member?.MaxHP;
+                before = battle.CurrentHp;
+                maxHp = battle.MaxHp;
+                shield = ((NativeCharacter*)battle.Address)->CharacterData.ShieldValue;
+            }
+            else if (member != null && member.MaxHP > 0 && member.CurrentHP <= member.MaxHP)
+            {
+                before = member.CurrentHP;
+                maxHp = member.MaxHP;
+            }
+            job = battle?.ClassJob.Value.Abbreviation.ToString() ?? member?.ClassJob.Value.Abbreviation.ToString() ?? job;
+        }
+        catch (Exception ex) { WarnMetadata(ex); }
+        try { effects = ReadStatuses(targetId, battle?.StatusList); }
+        catch (Exception ex) { WarnMetadata(ex); }
+        if (effects == null && member != null)
+        {
+            try { effects = ReadStatuses(targetId, member.Statuses); }
+            catch (Exception ex) { WarnMetadata(ex); }
+        }
         var barrier = Libra.Read(targetId, maxHp, ReplayActive);
-        return hit with { HpBefore = battle?.CurrentHp ?? member?.CurrentHP, MaxHp = maxHp,
-            ShieldPercent = battle == null ? null : ((NativeCharacter*)battle.Address)->CharacterData.ShieldValue,
-            CaptureTick = ClockTick, BarrierTotal = barrier.Amount, BarrierSource = barrier.Source };
+        return new(job, amount, effects == null ? "取得不可" : "", targetId, effects, before ?? barrier.CurrentHp, maxHp ?? barrier.MaxHp, shield,
+            CaptureTick: tick, BarrierTotal: barrier.Amount, BarrierSource: barrier.Source,
+            HpBasis: before == null && barrier.CurrentHp.HasValue ? "devLibraの直近HP（500ms以内）" : "");
     }
 
     private List<StatusInfo>? EnemySnapshot(uint id, NativeCharacter* caster = null)
     {
-        // The receive callback owns a valid caster pointer even when the managed object-table
-        // entry is absent (replay restoration / enemy helpers). Read before Original runs.
+        try { return ReadEnemy(id, caster); }
+        catch (Exception ex) { WarnMetadata(ex); return null; }
+    }
+
+    private List<StatusInfo>? ReadEnemy(uint id, NativeCharacter* caster)
+    {
         if (caster != null && (caster->EntityId == id || id == 0) &&
             caster->ObjectKind is FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind.BattleNpc or FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind.Pc)
         {
             var manager = caster->GetStatusManager();
             if (manager != null)
             {
-                var ids = new List<uint>();
-                foreach (ref var status in manager->Status)
-                    if (status.StatusId != 0) ids.Add(status.StatusId);
-                return statusCatalog.FromIds("", null, id, ids).Effects;
+                var result = new List<StatusInfo>();
+                var slots = manager->Status;
+                foreach (ref var s in slots[..Math.Min(slots.Length, (int)manager->NumValidStatuses)])
+                    if (Slot(id, s.StatusId, s.SourceObject.ObjectId, s.RemainingTime, s.Param) is { } item) result.Add(item);
+                return result;
             }
         }
-        if (objects.SearchByEntityId(id) is IBattleChara enemy)
-            return statusCatalog.FromIds("", null, id, enemy.StatusList.Select(s => s.StatusId)).Effects;
-        return null; // Missing actor is different from a successfully read, empty status list.
+        return id is 0 or 0xE0000000 ? null : ReadStatuses(id, (objects.SearchByEntityId(id) as IBattleChara)?.StatusList);
     }
 
     // Packet layout: four-byte count header, then 0x58-byte full or 0x10-byte basic entries.
     // Sequence + actor identify the hit; unrelated HP updates must never paint a row red.
-    private void ReadResults(byte* packet, bool basic, byte replaying)
+    private void ReadResults(uint target, byte* packet, bool basic, byte replaying)
     {
         if (packet == null || disposed || !Config.Enabled || !client.IsLoggedIn || client.IsPvP ||
             !CapturePolicy.Allows(Config.Mode, ReplayActive, ReplayPaused) || (replaying != 0 && Config.Mode != CaptureMode.Replay)) return;
@@ -347,17 +553,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (count > (basic ? 64 : 16)) return;
         var ids = PartyIds();
         foreach (var result in HpPackets.Read(new ReadOnlySpan<byte>(packet, 4 + count * (basic ? 0x10 : 0x58)), basic, ClockTick))
-            if (ids.Contains(result.Target)) hpResults.Enqueue(result);
+        {
+            var actor = count == 1 && result.Target is (0 or 0xE0000000) ? target : result.Target;
+            if (result.Sequence != 0 && ids.Contains(actor)) hpResults.Enqueue(result with { Target = actor });
+        }
     }
     private void ReceiveResult(uint target, byte* packet, byte replaying)
     {
-        try { ReadResults(packet, false, replaying); }
+        try { ReadResults(target, packet, false, replaying); }
         catch (Exception ex) { Fail("HP結果取得", ex); }
         finally { resultHook!.Original(target, packet, replaying); }
     }
     private void ReceiveBasicResult(uint target, byte* packet, byte replaying)
     {
-        try { ReadResults(packet, true, replaying); }
+        try { ReadResults(target, packet, true, replaying); }
         catch (Exception ex) { Fail("HP結果取得", ex); }
         finally { basicResultHook!.Original(target, packet, replaying); }
     }
@@ -382,7 +591,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
                         var effect = rawStatus[j];
                         if (effect.Type is not (14 or 15)) continue;
                         var recipient = effect.Type == 15 || (effect.Param4 & 0x80) != 0 ? source : (uint)(ulong)targets[i];
-                        if (ids.Contains(recipient)) buffApplications.Observe(recipient, effect.Value, source, header->ActionId, Environment.TickCount64);
+                        if (!ids.Contains(recipient)) continue;
+                        var giver = (effect.Param4 & 0x20) != 0 ? (uint)(ulong)targets[i] : source;
+                        bool? boosted = null;
+                        try
+                        {
+                            if (header->ActionId == 7382 && objects.SearchByEntityId(giver) is IBattleChara paladin &&
+                                paladin.StatusList is { Address: not 0 } buffs)
+                                boosted = buffs.Any(b => b.StatusId is 71 or 1191 or 1978 or 4168 or 74 or 3829);
+                        }
+                        catch (Exception ex) { WarnMetadata(ex); }
+                        buffApplications.Observe(recipient, effect.Value, giver, header->ActionId, Environment.TickCount64, boosted);
                     }
                 }
                 var sourceObject = objects.SearchByEntityId(source);
@@ -402,11 +621,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     for (var j = 0; j < 8; j++)
                     {
                         var effect = raw[j];
-                        batch.Add(source, target, effect.Type, effect.Param3, effect.Param4, effect.Value, effect.Param1);
+                        batch.Add(source, target, effect.Type, effect.Param3, effect.Param4, effect.Value, effect.Param1, effect.Param0);
                     }
                 }
                 var action = data.GetExcelSheet<Lumina.Excel.Sheets.Action>().GetRowOrDefault(header->ActionId);
-                var name = RecordingRules.ActionName(header->ActionId, action?.ActionCategory.RowId ?? 0, action?.Name.ToString());
+                var name = RecordingRules.ActionName(header->ActionId, action?.ActionCategory.RowId ?? 0, gameText.ResolveRsv(action?.Name.ExtractText() ?? ""));
                 var sourceName = sourceObject?.Name.TextValue;
                 if (string.IsNullOrEmpty(sourceName) && caster != null) sourceName = caster->NameString;
                 if (string.IsNullOrEmpty(sourceName)) sourceName = $"不明（ID:{source:X8}）";
@@ -418,7 +637,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                         objects.SearchByEntityId(group.Key)?.Name.TextValue ?? $"不明（ID:{group.Key:X8}）";
                     var eventName = group.Any(d => d.Redirected) ? name + "（反射・反撃等）" : name;
                     queue.Enqueue(new(tick, at, group.Key, header->GlobalSequence, header->ActionId, originName,
-                        eventName, group.Select(d => Snapshot(d.Target, d.Amount) with { DamageType = d.DamageType, SpecialDamage = d.Special }).ToList(),
+                        eventName, group.Select(d => Snapshot(d.Target, d.Amount) with { DamageType = d.DamageType, SpecialDamage = d.Special, Parts = d.Parts }).ToList(),
                         EnemyEffects: EnemySnapshot(group.Key, group.Key == source ? caster : null)));
                 }
                 if (!anyDamage && (Current != null || PartyInCombat) && sourceObject is IBattleNpc)
@@ -437,24 +656,75 @@ public sealed unsafe class Plugin : IDalamudPlugin
         finally { hook!.Original(source, caster, pos, header, effects, targets); }
     }
 
-    private void ReceiveActorControl(uint entityId, uint category, uint arg1, uint arg2, uint arg3, uint arg4,
-        uint arg5, uint arg6, uint arg7, uint arg8, GameObjectId targetId, bool isRecorded)
+    // Enrich only the nested DoT notification. This path never emits a second damage event.
+    private void ObservePeriodic(StatusManager* manager, BattleChara* target, uint status, int mode, uint value, uint source, int type)
     {
         try
         {
-            var amount = PeriodicDamage.Decode(category, arg2);
-            if (CanCapture && (!isRecorded || Config.Mode == CaptureMode.Replay) && amount.HasValue && PartyIds().Contains(entityId))
+            if (pendingDot is { } dot && target != null && target->EntityId == dot.Actor &&
+                dot.Status == status && dot.Amount == value && status != 0)
             {
-                var tick = ClockTick;
-                var statusName = arg1 == 0 ? null : data.GetExcelSheet<Status>().GetRowOrDefault(arg1)?.Name.ToString();
-                // A periodic tick may aggregate several status sources. Never assign
-                // the total to one guessed enemy or split it into fabricated amounts.
-                queue.Enqueue(new(tick, DateTimeOffset.Now, 0, 0, arg1, "不明（継続ダメージ）",
-                    PeriodicDamage.Name(arg1, statusName), [Snapshot(entityId, amount)], "ActorControlDoT"));
+                if (source is not (0 or 0xE0000000)) dot.Source = source;
+                if (type is >= 1 and <= 8) dot.Type = (byte)type;
+            }
+        }
+        catch (Exception ex) { log.Warning(ex, "DoT補足情報の取得に失敗"); }
+        finally { periodicDetails!.Original(manager, target, status, mode, value, source, type); }
+    }
+
+    private void ReceiveActorControl(uint entityId, uint category, uint arg1, uint arg2, uint arg3, uint arg4,
+        uint arg5, uint arg6, uint arg7, uint arg8, GameObjectId targetId, bool isRecorded)
+    {
+        DotContext? context = null;
+        Hit? hit = null;
+        var at = default(DateTimeOffset);
+        try
+        {
+            if (PeriodicDamage.Decode(category, arg2) is { } damage && CanCapture &&
+                (!isRecorded || Config.Mode == CaptureMode.Replay) && PartyIds().Contains(entityId))
+            {
+                at = DateTimeOffset.Now;
+                hit = Snapshot(entityId, damage);
+                context = new(entityId, arg1, arg2);
             }
         }
         catch (Exception ex) { Fail("継続ダメージ取得", ex); }
-        finally { periodicHook!.Original(entityId, category, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, targetId, isRecorded); }
+        var previous = pendingDot;
+        pendingDot = context;
+        try { periodicHook!.Original(entityId, category, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, targetId, isRecorded); }
+        finally { pendingDot = previous; }
+        if (hit == null || context == null) return;
+        try
+        {
+            var source = context.Source != 0 ? context.Source : CombatDetails.SourceForDot(arg1, hit.Effects);
+            var origin = source == 0 ? null : objects.SearchByEntityId(source);
+            if (source != 0)
+            {
+                var ids = PartyIds();
+                if (ids.Contains(source) || RecordingRules.IsPetAction(origin?.OwnerId ?? 0,
+                    origin is IBattleNpc npc ? (byte)npc.BattleNpcKind : (byte)0, ids)) return;
+            }
+            var statusName = arg1 == 0 ? null : gameText.ResolveRsv(data.GetExcelSheet<Status>().GetRowOrDefault(arg1)?.Name.ExtractText() ?? "");
+            var candidate = arg1 == 0 ? CombatDetails.CommonDotCandidate(hit.Effects) : 0;
+            var basis = arg1 == 0 ? "合算通知（個別内訳なし）" : context.Source != 0 ? "継続ダメージ通知" :
+                source != 0 ? "同じステータスの付与元から推定" : "付与元未特定";
+            var name = source == 0 ? (arg1 == 0 ? "合算DoT" : "発生源不明") : origin?.Name.TextValue ?? $"敵 #{source:X8}";
+            // Only describe a common observed enemy. Never assign the combined amount to that actor.
+            var enemy = EnemySnapshot(source);
+            if (candidate != 0 && objects.SearchByEntityId(candidate) is IBattleNpc npcCandidate &&
+                !RecordingRules.IsPetAction(npcCandidate.OwnerId, (byte)npcCandidate.BattleNpcKind, PartyIds()))
+            {
+                enemy = EnemySnapshot(candidate);
+                basis = $"合算通知。敵ステータスは付与元候補 {npcCandidate.Name.TextValue} のもの";
+            }
+            queue.Enqueue(new(hit.CaptureTick, at, source, 0, arg1, name, PeriodicDamage.Name(arg1, statusName),
+                [hit with { DamageType = context.Type, SourceBasis = basis }], "ActorControlDoT", enemy));
+        }
+        catch (Exception ex)
+        {
+            log.Warning(ex, "DoTの追加情報に失敗したため受信額のみ記録します");
+            queue.Enqueue(new(hit.CaptureTick, at, 0, 0, arg1, "発生源不明", PeriodicDamage.Name(arg1, null), [hit], "ActorControlDoT"));
+        }
     }
 
     private void Update(IFramework _)
@@ -462,6 +732,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         try
         {
             SyncPlayback();
+            Libra.Update();
             if (!Config.Enabled) return;
             Drain();
             if (!CapturePolicy.Allows(Config.Mode, ReplayActive, ReplayPaused)) return;
@@ -489,7 +760,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
     private void Start(long tick, DateTimeOffset at)
     {
-        Current = new() { Content = ContentName, Start = at, Mode = Config.Mode, ReplayStartSeconds = Config.Mode == CaptureMode.Replay ? replayPositionSeconds : 0 };
+        Current = new() { AnalysisVersion = 4, Content = ContentName, Start = at, Mode = Config.Mode, ReplayStartSeconds = Config.Mode == CaptureMode.Replay ? replayPositionSeconds : 0 };
         Selected = Current; startTick = tick; grouper = new(); seenCombat = false; outOfCombatTick = null;
         pendingPath = "";
         try
@@ -508,11 +779,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             if (Current == null) Start(packet.Tick, packet.At);
             outOfCombatTick = null;
+            var enemy = packet.EnemyEffects?.Select(s => ResolveStatus(s, true)).ToList();
             var hits = packet.Hits.Count > 0 ? packet.Hits : [new Hit("", null, "")];
             foreach (var row in grouper.Add(packet.Source, packet.Sequence, packet.ActionId, packet.Tick,
                          Math.Max(0, Stopwatch.GetElapsedTime(startTick, packet.Tick).TotalSeconds), packet.Enemy, packet.Action, hits, packet.Origin))
             {
-                var enriched = row with { EnemyEffects = packet.EnemyEffects };
+                var enriched = CombatDetails.RefreshDotName(row with { EnemyEffects = enemy, Hit = Analyse(row.Hit) });
                 Current!.Rows.Add(enriched);
                 added = true;
                 try { writer?.WriteLine(Csv.Line(enriched)); }
@@ -524,14 +796,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
         while (hpResults.TryDequeue(out var result))
         {
             // Late resolution after duty completion can still update the most recent encounter.
-            var encounters = (Current != null ? new[] { Current }.Concat(History.Items.Take(1)) : History.Items.Take(1)).ToList();
-            foreach (var encounter in encounters)
-                for (var i = 0; i < encounter.Rows.Count; i++)
-                {
-                    var row = encounter.Rows[i];
-                    var updated = HpCorrelation.Apply(row, result, Stopwatch.Frequency);
-                    if (updated != row) { encounter.Rows[i] = updated; if (encounter.End != null) changed.Add(encounter); }
-                }
+            if (Current != null && HpCorrelation.Update(Current, result, Stopwatch.Frequency)) continue;
+            if (lastCompleted != null && lastCompleted.Mode == Config.Mode && result.Tick >= completedTick &&
+                result.Tick - completedTick <= Stopwatch.Frequency * 15 &&
+                HpCorrelation.Update(lastCompleted, result, Stopwatch.Frequency)) changed.Add(lastCompleted);
         }
         foreach (var encounter in changed)
         {
@@ -543,6 +811,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     {
         var e = Current;
         if (e == null) return;
+        lastCompleted = e;
+        completedTick = ClockTick;
         Current = null;
         e.DurationSeconds = Math.Max(e.Rows.LastOrDefault()?.Seconds ?? 0, Stopwatch.GetElapsedTime(startTick, tick ?? ClockTick).TotalSeconds);
         e.End = e.Start.AddSeconds(e.DurationSeconds); e.EndReason = reason;
@@ -550,6 +820,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             var complete = writer != null;
             writer?.Dispose(); writer = null;
+            RefreshLabels(e);
+            recorded.Learn(e.Rows);
+            RefreshLabels(e);
             if (complete)
             {
                 var final = Csv.Unique(Path.GetDirectoryName(pendingPath)!, Csv.FileName(e));
@@ -569,17 +842,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
     }
     private void Boundary(string reason) { waitForCombatClear = Config.Mode == CaptureMode.Normal; Drain(); Finish(reason); }
-    private void TerritoryChanged(uint _) { buffApplications.Clear(); Boundary("エリア移動"); }
-    private void Logout(int type, int code) => Boundary("ログアウト");
+    private void TerritoryChanged(uint _) { waitForCombatClear = Config.Mode == CaptureMode.Normal; EndSession("エリア移動"); }
+    private void Logout(int type, int code) => EndSession("ログアウト");
     private void Wiped(Dalamud.Game.DutyState.IDutyStateEventArgs _) => Boundary("全滅");
     private void Completed(Dalamud.Game.DutyState.IDutyStateEventArgs _) => Boundary("コンテンツ終了");
     private void Fail(string context, Exception ex) { Error = context + ": " + ex.Message; log.Error(ex, context); }
     public void Dispose()
     {
-        disposed = true; hook?.Disable(); periodicHook?.Disable(); resultHook?.Disable(); basicResultHook?.Disable();
+        disposed = true; hook?.Disable(); periodicHook?.Disable(); periodicDetails?.Disable(); resultHook?.Disable(); basicResultHook?.Disable();
         framework.Update -= Update; client.TerritoryChanged -= TerritoryChanged; client.Logout -= Logout;
         duty.DutyWiped -= Wiped; duty.DutyCompleted -= Completed;
         pi.UiBuilder.Draw -= window.Draw; pi.UiBuilder.OpenMainUi -= window.Open; pi.UiBuilder.OpenConfigUi -= window.Open;
-        commands.RemoveHandler("/amt"); Drain(); Finish("プラグイン終了"); hook?.Dispose(); periodicHook?.Dispose(); resultHook?.Dispose(); basicResultHook?.Dispose(); window.Dispose();
+        commands.RemoveHandler("/amt"); Drain(); Finish("プラグイン終了"); hook?.Dispose(); periodicHook?.Dispose(); periodicDetails?.Dispose(); resultHook?.Dispose(); basicResultHook?.Dispose(); Libra.Dispose(); window.Dispose();
     }
 }

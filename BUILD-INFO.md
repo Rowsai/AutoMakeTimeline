@@ -1,41 +1,113 @@
-﻿# Build / validation record
+# Auto Make Timeline 1.0.0.4　ビルド・検証報告
 
-- Date: 2026-09-20 (JST)
-- Version: 1.0.0.3. Update: both modes use the monotonic real-time clock from combat detection; playback position is used only for seek detection and metadata. Pause time is included; playback speed does not scale elapsed time.
-- Target: Windows x64, Dalamud API15, .NET 10
-- .NET SDK: 10.0.300
-- Dalamud.NET.Sdk: 15.0.0
-- Reference Dalamud assembly: 15.0.3.5
-- Reference distribution commit: e81744f6aea94bb6781affdd0d0b9319592f95d9
-- Dalamud.dll SHA256: 1F662AA14DCD6FFB6E9B2A27B33EF93C04792CA2F9C41E863539AF9EE9F6E255
-- Result: Release build, zero errors / warnings; 165 offline checks passed.
-- In-game load, native hook behavior, UI rendering and live combat accuracy: NOT TESTED.
-- Complete capture of all forms of damage: NOT GUARANTEED. Two native notification paths are supported; unnotified / direct HP-setting loss is not inferred. See README.ja.md.
+## 対象と検証状況
 
-Reference sources inspected:
+今回の変更対象はAMTのみです。devLibraの再ビルドや差し替えは不要です。導入方法と数値の見方は [README.ja.md](README.ja.md) に記載しています。
 
-- FFXIVClientStructs: f5c817534f3ce4d1e0e5c578cf6ea50c6483b160
-- BossMod: 162fde51b5e56ca133cbc13502ae03548a23f461
+| 項目 | 内容 |
+| --- | --- |
+| 動作対象 | Windows x64、Dalamud API 15、.NET 10 |
+| ビルド環境 | .NET SDK 10.0.300、Dalamud.NET.Sdk 15.0.0 |
+| 参照したDalamud | アセンブリ 15.0.4.3 |
+| ビルド構成 | Release |
+| 通常のオフラインテスト | 254件合格 |
+| devLibraのDLLを使用した追加検証 | 10版 × 11件で110件合格。通常分と合わせて364件合格 |
+| 実ゲーム上の検証 | 未実施。通常戦闘・リプレイの受信、画面描画、devLibra連携を含む |
 
-The source repositories and host DLLs are not bundled in this package.
-The 165 tests cover replay/live mode isolation, pause/seek/speed policies, replay metadata,
-pet/companion exclusion and preservation of enemy helper events,
-damage decoding, non-damage exclusion, same-event grouping,
-duplicate handling, missing sequences, CSV schema/escaping/BOM, elapsed time,
-live write flushing, filename collisions, persistent history retention and
-corrupt-history handling, incoming retaliation routing, unknown/helper sources,
-periodic damage versus healing, and synthetic Earthshaker-to-CSV processing.
-The Earthshaker test is synthetic, not a captured in-game packet.
-They do not substitute for native game integration tests.
-Replay packet reception, seek restoration behavior, ReplayGroup membership and the
-redesigned ImGui UI require in-game validation; no live replay/render test was run.
+参照した `Dalamud.dll` の SHA-256 は `D6A1078C3529756228A6E3D6CECE22BA0DE65D284F417CEC4CC08B50DD4084ED` です。別のDalamud環境で再ビルドすると、参照するDLLの内容が異なる場合があります。
 
-Rebuilding against another Dalamud development installation changes the host
-reference inputs; this record describes the initial supplied build only.
+## devLibra Barrier HPの互換性
 
-Additional revision at requested version 1.0.0.3: FC-equivalent filtering by buff icon family, separate buff/debuff fields and CSV columns, native game icons paired with names, legacy history normalization. UI icon rendering remains untested in game.
+devLibra標準版のv1.0.0.4～v1.0.0.9およびv1.0.1.0～v1.0.1.3を対象に、各版のソースとDLLを確認しました。v1.0.1.3は別チャットで作成した配布用 `latest.zip` と同一のDLLを使用しました。ほかの9版は各ソースZIPのコピーを検証用にビルドしました。元のdevLibraプロジェクトや配布物に変更はありません。
 
+標準版の10版は、共通の `devLibra.Plugin.GetBarrierHpDebugInfo()` で画面用のデータを返します。AMTはDalamudが有効と判定したdevLibraの内部メソッドから、被弾時に読み取り専用で `BarrierHp` を参照します。表示順の番号は1から始まるため、ゲーム内のパーティリストの同じ場所にある対象IDと照合します。通常版の下限は1.0.0.4で、上限は設定していません。将来この内部メソッドや戻り値の形式が変わる場合は、AMT側の対応が必要になる可能性があります。
 
-Current revision: AMT-only update at unchanged version 1.0.0.3. Reduction rates are extracted from Japanese ActionTransient descriptions, with status/ability identity mappings and observed status-application provenance for ambiguous child buffs. No hard-coded percentage fallback. Recovery and barrier percentages are excluded. The additive aggregation and base*(1+percent/100)+barrier formula remain unchanged. Description evidence is persisted and exported. Prior linked devLibra source, binary and ZIP were not modified.
+| 検証内容 | オフラインでの結果 |
+| --- | --- |
+| 取得方法と対象の識別 | 全10版で実際の取得メソッドを呼び出し、テスト用の1番・8番のメンバーを区別 |
+| 数値の選択 | 現在HP 5,000、最大HP 10,000、シールド率12%、Barrier 1,234、Display HP 6,234の例で1,234を取得 |
+| 想定ダメージ | 被ダメージ10,000、軽減20%、Barrier 1,234で13,234。直接攻撃とDoTの両方でCSVにも反映 |
+| 不一致とゼロ | HP・最大HP・率の不一致、位置の重複、負数を除外。取得済みの0は0として保持 |
+| モードと時刻 | 通常とリプレイを区別し、更新から500ミリ秒を超えたリストを除外 |
 
-165 offline checks passed, including full-width/decimal text, physical/magic splits, healing exclusion, conflicting rates, source-specific secondary effects, changed description values, history preservation and provenance expiry. In-game native provenance hooks and UI rendering remain NOT TESTED. Packaging builds only AMT and includes only AMT sources.
+この追加検証では各DLLを隔離したテスト環境に読み込み、画面用のデータにテスト値を設定しました。ゲーム側のパーティリスト更新イベント、実際の被弾時のタイミング、リプレイの実再生は未検証です。プラグイン本体は外部DLLを読み込む処理やdevLibraのデータを書き換える処理を含みません。
+
+検証用DLLを用意した環境では、下記のように信頼できるローカルのDLLを指定すると追加検証を実行できます。最後の引数には複数のDLLを並べられます。
+
+```powershell
+dotnet run --project ./Tests/Tests.csproj -c Release -- --devlibra "$env:APPDATA/XIVLauncher/addon/Hooks/dev" "./devLibra.dll"
+```
+
+## 既存の戦闘履歴を使った再集計結果
+
+以下は従来の記録済みデータによる計算・出力の検証です。今回追加したdevLibraとの接続試験とは別に集計しています。
+
+既存100戦の履歴を読み取り専用で開き、保存された情報と手元の展開済み日本語データ（アクション1,901件、ステータス5,851件）で再計算しました。全28,656行から、ダメージのない行動を除く22,820行を集計しました。うち5,048行は被ダメージ0です。元の履歴とCSVは変更していません。
+
+| 項目 | 旧仕様を保存データから再現 | 1.0.0.4 での再集計 |
+| --- | ---: | --- |
+| 軽減率 | 単一の値が15,891件 | 単一の値が22,461件、範囲表示が359件 |
+| 想定ダメージ | 15,581件算出、7,239件空欄 | 指定式が22,158件、参考値が662件、空欄0件 |
+| 残りHP | 20,587件に値あり、2,233件空欄 | 保存済み20,587件、推定2,233件、空欄0件 |
+| 味方デバフ名に未解決の識別子が残る行 | 3,011件 | 同じ履歴内の名称で補完し0件 |
+
+- 軽減率が範囲になった359件のうち232件は物理・魔法を特定できず、127件はインターベンションの付与時の追加条件を確認できませんでした。旧仕様で単一の値だった87件も、条件が確認できないため範囲で表示します。
+- 新旧とも単一の軽減率が出た行のうち462件で計算結果が変わりました。範囲軽減の発生側と受け手側の二重加算を防ぎ、追加効果を付与元の該当箇所から読み取ります。
+- 参考値662件の内訳は、バリアの概算のみ303件、軽減幅の下限のみ301件、両方58件です。指定式では元の被ダメージも含め、被ダメージ10,000、軽減20%、バリア合計2,000なら14,000です。
+- CSVに変換した22,820行をメモリ上で再読込し、全行で31列を維持し、残りHP・想定ダメージ・軽減率・攻撃区分・想定の区分が計算結果と一致しました。
+
+この検証で確認したのは、保存されたデータの再計算と出力です。過去に記録されなかった攻撃やバフは検証対象に含められません。未取得の情報がある場合の参考値・推定値を含むため、空欄が0件でも全件で実測値が得られたことを意味しません。
+
+## HPとDoTの内訳
+
+同じ攻撃を複数人が受けた場合は、対象者ごとに1件と数えています。
+
+| 区分 | 被ダメージの記録 | 残りHPが保存されていた行 | 残りHPが欠けていた行 |
+| --- | ---: | ---: | ---: |
+| 直接攻撃 | 22,521 | 20,587 | 1,934 |
+| DoT | 299 | 0 | 299 |
+| 合計 | 22,820 | 20,587 | 2,233 |
+
+DoTのうち287件は合算通知でした。攻撃ごとの内訳を復元できない場合に、同じ合計値を複数の効果に重複して計上しないことが重要です。
+
+残りHPが保存されていた20,587件のうち、7,524件で「被弾前HPから被ダメージを引き、下限を0とした値」が保存済みの残りHPと異なりました。このため、攻撃と対象者が一致する結果通知を優先し、推定値は明示します。推定で空欄を補えた件数と、ゲームからHPを取得できた件数は区別してください。
+
+## ソースからの再現手順
+
+Windows x64、.NET SDK 10、Dalamud API 15の開発用DLLが必要です。`source.zip` を展開し、`build.ps1` がある `AutoMakeTimeline` フォルダで実行します。
+
+```powershell
+pwsh -File ./build.ps1
+```
+
+スクリプトはReleaseビルドとテストを実行してから、`artifacts/latest.zip` と `artifacts/source.zip` を作成します。`-OutputDirectory` で出力先を変更できます。DalamudやFFXIVClientStructsなどのホスト提供DLL、個人の履歴・設定、devLibraはAMTの配布物に含めません。
+
+ビルドとテストを個別に実行する場合は、同じフォルダで次のコマンドを使います。
+
+```powershell
+dotnet build ./AutoMakeTimeline/AutoMakeTimeline.csproj -c Release
+dotnet run --project ./Tests/Tests.csproj -c Release
+```
+
+オフラインテストでは入力例を使い、ダメージの復元、反射の適用先、複数対象の集約、軽減率の抽出、想定ダメージ、HPの照合、CSV、履歴、モード切り替えなどを確認します。アースシェイカーのテストは合成した入力を使います。ゲームの通知を実際に取得する経路は次の実機確認の対象です。
+
+## 実機での確認手順
+
+以下は**未実施の確認項目**です。比較時にはコンテンツ名、通常／リプレイ、攻撃No.、時刻、対象ジョブをそろえます。HPと想定ダメージは値と一緒に、確定・推定・参考の区別も記録します。
+
+| 場面 | 操作 | 確認する結果 |
+| --- | --- | --- |
+| 起動と終了 | API 15でAMTを有効にし、`/amt`、`/amt on`、`/amt off` を順に実行 | バージョンが1.0.0.4で、監視開始・停止と記録確定ができる |
+| 直接攻撃 | 通常攻撃、全体攻撃、ブロック、受け流し、無敵、10万以上のダメージを記録 | ジョブ・被ダメージ・対象数がゲームの通知と一致し、同一No.内で被ダメージが降順になる |
+| DoT | 床ダメージ、同時に複数のDoTが有効な区間、HoTがある区間を比較 | 直接攻撃とDoTを絞り込める。合算通知は合計を1回記録し、回復は混入しない |
+| 攻撃元 | アースシェイカーなどの補助オブジェクト、反射・反撃、ペットの行動を比較 | パーティが受けた通知を保持し、ペットのアクションは除外する |
+| 味方のステータス | 攻撃強化・回復・軽減・食事が重なる区間と、被弾直前に効果が切れる区間を選択 | 被弾直前の有効な強化と弱体を区別し、食事とカンパニーアクションを除外する。名称・アイコン・Tipsを読める |
+| 敵のステータス | リプライザル、アドルや牽制、敵へのDoTとデスデザインを比較 | 敵デバフに与ダメージ関連の効果が残り、味方に付いたDoTは味方デバフで確認できる |
+| 軽減 | ナイトの堅守の付与元を変え、物理・魔法別の攻撃と範囲軽減を比較 | 付与元のLv100相当の説明と軽減の内訳が一致し、同じ範囲軽減の発動と効果を二重加算しない |
+| 残りHP | 連続被弾、同時回復、被ダメージ0、致死、全滅直前の遅延通知を比較 | 同一攻撃・同一対象の確定HPを優先し、推定0だけで死亡と判定しない |
+| devLibraの接続 | 標準版を有効にし、AMTの「連携プラグイン」で状態を確認。devLibraを再読み込みする | 正しいバージョンと「直接参照」が表示され、被弾時に「受信成功」が表示される。再読み込み後も再接続する |
+| バリアと想定値 | devLibra接続時と未接続時、パーティ順を替えた後の同一対象を確認 | 連携値と補助計算を区別する。被ダメージ10,000・軽減20%・バリア2,000の条件なら想定14,000になる |
+| リプレイ | 同一戦闘を等速・倍速で再生し、一時停止・再開・巻き戻しを行う | 実時間で経過し、一時停止中の復元通知を除外する。大きな位置変更を検出すると別記録に分かれる |
+| 画面と保存 | 行選択、列順変更、全列非表示と再表示、履歴からのCSV再出力を行う | 選択した行の詳細をたどれる。記録確定後の画面とCSVで、並び・数値・取得根拠が一致する |
+
+HPを直接変更するギミックなど、ダメージ通知そのものが届かない場合には被ダメージ量を復元できません。過去の履歴のみから新しいゲーム通知が正しく届くかを確認することもできません。

@@ -6,6 +6,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../AutoMakeTimeline/BarrierCompatibility.cs" Link="BarrierCompatibility.cs" />
+    <Compile Include="../AutoMakeTimeline/CombatDetails.cs" Link="CombatDetails.cs" />
     <Compile Include="../AutoMakeTimeline/Models.cs" Link="Models.cs" />
     <Compile Include="../AutoMakeTimeline/DamageAnalysis.cs" Link="DamageAnalysis.cs" />
     <Compile Include="../AutoMakeTimeline/DefenseStatusIds.cs" Link="DefenseStatusIds.cs" />

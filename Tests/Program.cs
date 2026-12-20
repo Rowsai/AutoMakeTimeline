@@ -11,6 +11,8 @@ void Check(bool value, string name)
 }
 try
 {
+    BarrierChecks.Run(Check, args);
+    RateChecks.Run(Check);
     Check(CapturePolicy.Allows(CaptureMode.Normal, false, false), "Normal mode accepts live combat");
     Check(!CapturePolicy.Allows(CaptureMode.Normal, true, false), "Normal mode excludes replay events");
     Check(!CapturePolicy.Allows(CaptureMode.Replay, false, false), "Replay mode excludes live combat");
@@ -48,7 +50,7 @@ try
     Check(catalog.Normalize(new Hit("DRK", 1, "未知の効果")).Effects!.Any(s => s.Category == 0), "Unknown legacy effect retained and labelled");
     Check(catalog.Normalize(splitHit) == splitHit || catalog.Normalize(splitHit).Effects!.SequenceEqual(splitHit.Effects!), "New history retains effect metadata on reload");
     Check(Csv.Line(new(1, 10, "敵", "攻撃", splitHit)).Contains("\"ランパート\",\"毒\""), "CSV separates buffs and debuffs");
-    Check(Csv.Header.Split(',').Length == 18, "CSV has eighteen integration analysis columns");
+    Check(Csv.Header.Split(',').Length == 31, "CSV preserves the first 18 columns and includes impact details");
     var effectRoundTrip = System.Text.Json.JsonSerializer.Deserialize<Hit>(System.Text.Json.JsonSerializer.Serialize(splitHit))!;
     Check(effectRoundTrip.Effects!.SequenceEqual(splitHit.Effects!), "Icons and categories persist in JSON");
     var descriptionCatalog = new AbilityRateCatalog([
@@ -79,6 +81,42 @@ try
     Check(AdditiveRates.Percent(new(1191, "ランパート", 1, 1), 1) == null, "No fallback to old hard-coded rate if description is missing");
     var persistedRate = catalog.Normalize(rampart is { } persisted ? new Hit("PLD", 1, "", Effects: [persisted]) : throw new Exception());
     Check(persistedRate.Effects![0].ReductionPhysical == 20, "Captured description rate survives catalog normalization");
+    var rawStatus = new StatusInfo(5078, "_rsv_5078_1", 42, 2, Description: "_rsv_5078_2");
+    Check(StatusText.Name(rawStatus).Contains("Status#5078") && !StatusText.Name(rawStatus).Contains("_rsv_"), "Unresolved RSV is identified rather than exposed as a name");
+    Check(StatusText.Effect(rawStatus).Contains("配信待ち"), "Missing RSV effect is explicit");
+    var delivered = false;
+    var delayedCatalog = new StatusCatalog([rawStatus], s => delivered ? s with { Name = "被ダメージ上昇", Description = "受けるダメージが増加する。" } : s);
+    Check(delayedCatalog.FromIds("DRK", 100, 10, [5078]).Debuffs.Contains("名称未取得"), "Unresolved capture uses an explicit pending name");
+    delivered = true;
+    var resolvedStatus = delayedCatalog.FromIds("DRK", 100, 10, [5078]).Effects!.Single();
+    Check(resolvedStatus.Name == "被ダメージ上昇" && StatusText.Effect(resolvedStatus) == "受けるダメージが増加する。", "Delayed resolution refreshes both name and effect");
+    Check(System.Text.Json.JsonSerializer.Deserialize<StatusInfo>(System.Text.Json.JsonSerializer.Serialize(resolvedStatus))!.Description == resolvedStatus.Description, "Effect description survives persisted history");
+    Check(new Hit("DRK", 100, "", Effects: [resolvedStatus]).Debuffs == "被ダメージ上昇", "Party status text does not include effect descriptions");
+    var tipPercent = 15;
+    var nativeTips = new AbilityRateCatalog([new(16889, "タクティシャン", "未展開のTips")], new Dictionary<uint,string>(),
+        id => id == 16889 ? new(id, "タクティシャン", $"一定時間、自身と周囲のパーティメンバーの被ダメージを{tipPercent}％軽減させる。 効果時間：15秒") : null);
+    Check(nativeTips.Resolve(new(1951, "タクティシャン", 1, 1)).ReductionPhysical == 15, "Native formatted Tips replace unexpanded sheet description");
+    tipPercent = 10;
+    Check(nativeTips.Resolve(new(1951, "タクティシャン", 1, 1)).ReductionMagical == 10, "Live Tips refresh without stale default-rate cache");
+    Check(nativeTips.Resolve(new(2177, "タクティシャン", 1, 1)).ReductionPhysical == 10, "Alternate Tactician status resolves to canonical action Tips");
+    var succor = new AbilityRateCatalog([new(186, "意気軒昂の策", "対象に一定量のダメージを防ぐバリアを張る。このバリアは回復量の160％分のダメージを軽減する。")], new Dictionary<uint,string>());
+    var succorShield = succor.Resolve(new(297, "鼓舞", 1, 1), 186);
+    Check(AdditiveRates.Percent(succorShield, 1) == 0 && succorShield.ReductionSource!.Contains("devLibra"), "Succor barrier is not an unknown mitigation or 160 percent reduction");
+    Check(ReductionDescription.Parse("このバリアは回復量の160％分のダメージを軽減する。") == null, "Barrier coefficient never becomes percentage mitigation");
+    Check(DefenseRules.IsBarrier(DefenseRules.Describe(99999, "新バリア", 1, 1, false, "一定量のダメージを軽減する状態。")), "Resolved barrier description classifies previously unknown status ID");
+    var interventionMacro = "<if([gnum68==19],<if([gnum72>=82],ナイトの堅守効果：対象の被ダメージを10％軽減する。,)>,)>";
+    Check(ActionTipContext.AtLevel100(interventionMacro, 19) == "<if([19==19],<if([100>=82],ナイトの堅守効果：対象の被ダメージを10％軽減する。,)>,)>", "Intervention trait gates bind to PLD and Lv100 instead of current character");
+    Check(ActionTipContext.AtLevel100("<if([gnum68==31],<if([gnum72>=98],15,10)>,10)>", 31) == "<if([31==31],<if([100>=98],15,10)>,10)>", "Tactician Lv98 gate is enabled by Lv100 MCH context");
+    Check(ActionTipContext.AtLevel100("gnum108 gnum720 gnum68 gnum72", uint.MaxValue) == "gnum108 gnum720 0 100", "Role action sentinel is safe and unrelated global parameters remain untouched");
+    var interventionChild = Described(2675, "ナイトの堅守", 7382);
+    var sheltronChild = Described(2675, "ナイトの堅守", 25746);
+    Check(interventionChild.ReductionPhysical == 10 && interventionChild.ActionTips.Contains("インターベンション（Lv100）"), "Secondary mitigation stores source-specific Lv100 Tips");
+    Check(sheltronChild.ReductionPhysical == 15 && sheltronChild.ActionTips.Contains("ホーリーシェルトロン（Lv100）"), "Same-named self buff keeps separate originating action");
+    Check(Described(2675, "ナイトの堅守").ReductionPhysical == null && Described(2675, "ナイトの堅守").ActionTips.Contains("インターベンション"), "Ambiguous provenance shows candidate Tips without guessing a rate");
+    Check(System.Text.Json.JsonSerializer.Deserialize<StatusInfo>(System.Text.Json.JsonSerializer.Serialize(interventionChild))!.ActionTips == interventionChild.ActionTips, "Source Tips survive history serialization");
+    Check(catalog.Normalize(new Hit("PLD", 100, "", Effects: [rampart])).Effects![0].ActionTips == rampart.ActionTips, "Normalization preserves captured source Tips");
+    Check(StatusText.Effect(new(1, "敵強化", 1, 1, Description: "攻撃力が上昇する。")) == "攻撃力が上昇する。", "Enemy buff tips remain available");
+    Check(StatusText.Effect(new(2, "味方弱体", 1, 2, Description: "受けるダメージが増加する。")) == "受けるダメージが増加する。", "Party debuff tips use the same status description path");
     var observedBuffs = new BuffApplicationTracker();
     observedBuffs.Observe(10, 2675, 20, 7382, 1000);
     Check(observedBuffs.Find(10, 2675, 20, 1100) == 7382, "Buff source action keyed by target, status and caster");
@@ -91,7 +129,7 @@ try
     var analysisHit = new Hit("DRK", 800, "", 10, [rampart, offense], 5000, 10000, 0,
         DamageType: 5, CaptureTick: 1000);
     var analysisRow = new TimelineRow(1, 1, "敵", "攻撃", analysisHit, Sequence: 123, EnemyEffects: []);
-    Check(analysisHit.Buffs == "ランパート", "Party buff column excludes offensive buffs");
+    Check(analysisHit.Buffs == "ランパート,攻撃力アップ", "Party buff column includes offensive buffs");
     var reprisal = new StatusInfo(1193, "リプライザル", 1, 2);
     Check(DamageEstimate.Calculate(10000, 20, 2000) == 14000, "Confirmed formula: original damage plus percent increase plus barrier");
     Check(DamageEstimate.Calculate(1, 15, 0) == 2, "Fractional specified result rounds upward");
@@ -101,9 +139,9 @@ try
     Check(DamageEstimate.For(estimateRow).Value == 14000, "New estimate works with missing enemy statuses and an active barrier");
     Check(DamageEstimate.For(estimateRow with { Hit = estimateRow.Hit with { SpecialDamage = true, DamageType = 0 } }).Value == 14000,
         "Type-independent buffs calculate despite unknown attack type or special flag");
-    Check(DamageEstimate.For(estimateRow with { Hit = estimateRow.Hit with { BarrierTotal = null } }).Value == null, "Missing devLibra value not fabricated as zero");
-    Check(DamageEstimate.For(estimateRow with { Hit = estimateRow.Hit with { Effects = [new(999, "未設定軽減", 1, 1, Defensive: true)] } }).Value == null,
-        "Estimate explains unconfigured buff rates instead of inventing them");
+    Check(DamageEstimate.For(estimateRow with { Hit = estimateRow.Hit with { BarrierTotal = null, ShieldPercent = 12 } }) is { Value: 13200, Partial: true }, "Shield percent supplies an explicit estimate if IPC is missing");
+    Check(DamageEstimate.For(estimateRow with { Hit = estimateRow.Hit with { Effects = [new(999, "未設定軽減", 1, 1, Defensive: true)] } }) is { Value: 12000, Partial: true },
+        "Estimate includes known damage and shield with explicit unknown rate");
     var shieldHit = analysisHit with { Effects = [shield], ShieldPercent = 12 };
     Check(shieldHit.BarrierEstimate == 1200 && shieldHit.Buffs == "鼓舞", "Single shield shows name only");
     Check((shieldHit with { Effects = [shield, new(1178, "ブラックナイト", 1, 1)] }).Buffs == "鼓舞,ブラックナイト",
@@ -224,6 +262,7 @@ try
     Check(!RecordingRules.IncludeStatus(48, false), "Food status excluded");
     Check(!RecordingRules.IncludeStatus(353, true), "Company action excluded by metadata");
     Check(RecordingRules.IncludeStatus(1191, false), "Combat buffs retained");
+    ImpactChecks.Run(Check);
     var normalized = RecordingRules.NormalizeHistory(new(1, 10, "バハムート・プライム", bahamutAa,
         new("BLM", 3886, "カンパニーアクション：討伐経験値アップ,超える力,食事,ランパート")),
         new HashSet<string> { bahamutAa }, new HashSet<string> { "カンパニーアクション：討伐経験値アップ", "食事" });
